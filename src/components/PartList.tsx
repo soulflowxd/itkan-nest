@@ -1,4 +1,5 @@
-import { Layers2, Trash2, Download } from 'lucide-react';
+import { Layers2, Trash2, Download, Expand } from 'lucide-react';
+import { PartPreviewDialog } from './PartPreviewDialog';
 import { useId, useState } from 'react';
 import { useJobStore } from '../stores/job-store';
 import { AVAILABLE_STOCKS, dimension, getStock, stockLabel, srppTextureUrl } from '../lib/materials';
@@ -23,6 +24,8 @@ function PartThumb({part}:{part:JobPart}) {
 export function PartList({disabled}:{disabled:boolean}) {
   const {parts,updatePart,removePart}=useJobStore();
   const [exportError,setExportError]=useState('');
+  const [previewId,setPreviewId]=useState<string|null>(null);
+  const previewPart=parts.find(part=>part.id===previewId);
   const exportPart=(part:JobPart)=>{
     try {const file=exportPartDxf(part.name,part.analysis);downloadFile(file.filename,file.dxf);setExportError('');}
     catch(error){setExportError(error instanceof Error?error.message:'DXF export failed.');}
@@ -37,11 +40,12 @@ export function PartList({disabled}:{disabled:boolean}) {
       const measured=p.analysis.sourceThicknessMm;
       const mismatch=measured!==undefined&&Math.abs(measured-stock.thicknessMm)>.01;
       return <article className="part-card" key={p.id}>
-        <div className="part-overview"><div className="part-thumb"><PartThumb part={p}/></div><div className="part-info"><span className="part-index">PART {String(index+1).padStart(2,'0')}</span><h3 title={p.name}>{p.name}</h3><p>{dimension(p.analysis.boundingBox.width)} ×<br/>{dimension(p.analysis.boundingBox.height)}</p></div>{/\.(dxf|step|stp)$/i.test(p.name)&&<Hint label="Export this part as DXF"><button type="button" className="part-dxf-action" disabled={disabled} aria-label={`Export ${p.name} as DXF`} onClick={()=>exportPart(p)}><Download size={12}/>DXF</button></Hint>}<Hint label="Remove part"><button className="icon-button delete-button" disabled={disabled} aria-label={`Remove ${p.name}`} onClick={()=>removePart(p.id)}><Trash2 size={15}/></button></Hint></div>
+        <div className="part-overview"><button type="button" className="part-thumb part-preview-trigger" aria-label={`Preview ${p.name} DXF`} onClick={()=>setPreviewId(p.id)}><PartThumb part={p}/><span className="part-preview-badge" aria-hidden="true"><Expand size={11}/></span></button><div className="part-info"><span className="part-index">PART {String(index+1).padStart(2,'0')}</span><h3 title={p.name}>{p.name}</h3><p>{dimension(p.analysis.boundingBox.width)} ×<br/>{dimension(p.analysis.boundingBox.height)}</p></div>{/\.(dxf|step|stp)$/i.test(p.name)&&<Hint label="Download this part as DXF"><button type="button" className="part-dxf-action" disabled={disabled} aria-label={`Export ${p.name} as DXF`} onClick={()=>exportPart(p)}><Download size={14}/>DXF</button></Hint>}<Hint label="Remove part"><button className="icon-button delete-button" disabled={disabled} aria-label={`Remove ${p.name}`} onClick={()=>removePart(p.id)}><Trash2 size={15}/></button></Hint></div>
         <div className="part-edit"><label>Stock<Select value={p.stockId} disabled={disabled} onValueChange={stockId=>updatePart(p.id,{stockId})}><SelectTrigger size="sm" aria-label={`Stock for ${p.name}`}><SelectValue/></SelectTrigger><SelectContent>{choices.map(s=><SelectItem key={s.id} value={s.id}>{stockLabel(s)}</SelectItem>)}</SelectContent></Select></label><label className="quantity-label">Qty<input aria-label={`Quantity for ${p.name}`} type="number" min={1} max={500} step={1} value={p.quantity} disabled={disabled} onChange={e=>updatePart(p.id,{quantity:Number(e.target.value)})}/></label></div>
         {measured!==undefined&&<p className={mismatch?'part-warning':'field-hint'}>STEP: {dimension(measured/25.4)}{mismatch?' — differs from selected stock. Profile stays unchanged.':''}</p>}
         {p.analysis.warnings.filter(w=>!w.startsWith('STEP thickness')).map((w,i)=><p className="field-hint" key={i}>{w}</p>)}
       </article>;
     })}</div>}
+    {previewPart&&<PartPreviewDialog open onOpenChange={value=>{if(!value)setPreviewId(null);}} name={previewPart.name} analysis={previewPart.analysis} onDownload={()=>exportPart(previewPart)}/>}
   </section>;
 }
