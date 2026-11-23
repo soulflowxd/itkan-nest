@@ -19,6 +19,10 @@ business logic, credentials and deployment settings are not included.
 - dxf-parser: MIT, https://github.com/gdsestimating/dxf-parser
 - React and Zustand: MIT; Convex: Apache-2.0; Convex Auth: Apache-2.0.
 - Lucide: ISC; Geist font: SIL Open Font License 1.1.
+- shadcn/ui component source (adapted in `src/components/ui`): MIT,
+  https://github.com/shadcn-ui/ui
+- Radix UI primitives (`radix-ui`): MIT, https://github.com/radix-ui/primitives
+- class-variance-authority, clsx, tailwind-merge, tw-animate-css: MIT.
 
 Installed dependency packages contain their full licenses. The CAD WebAssembly
 module remains a separate runtime-loaded asset; the package source/build
