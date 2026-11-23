@@ -8,6 +8,8 @@ import { holeFlags } from '../lib/reference/cut-edges';
 import { outlinePathData } from '../lib/reference/nesting';
 import type { JobPart } from '../lib/job';
 import { downloadFile, exportPartDxf } from '../lib/export-sheet';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
+import { Hint } from './ui/tooltip';
 
 function PartThumb({part}:{part:JobPart}) {
   const patternId=`thumb-${useId().replace(/[^a-zA-Z0-9_-]/g,'')}`;
@@ -35,8 +37,8 @@ export function PartList({disabled}:{disabled:boolean}) {
       const measured=p.analysis.sourceThicknessMm;
       const mismatch=measured!==undefined&&Math.abs(measured-stock.thicknessMm)>.01;
       return <article className="part-card" key={p.id}>
-        <div className="part-overview"><div className="part-thumb"><PartThumb part={p}/></div><div className="part-info"><span className="part-index">PART {String(index+1).padStart(2,'0')}</span><h3 title={p.name}>{p.name}</h3><p>{dimension(p.analysis.boundingBox.width)} ×<br/>{dimension(p.analysis.boundingBox.height)}</p></div>{/\.(dxf|step|stp)$/i.test(p.name)&&<button type="button" className="part-dxf-action" disabled={disabled} aria-label={`Export ${p.name} as DXF`} title="Export this part as DXF" onClick={()=>exportPart(p)}><Download size={12}/>DXF</button>}<button className="icon-button delete-button" disabled={disabled} title={`Remove ${p.name}`} aria-label={`Remove ${p.name}`} onClick={()=>removePart(p.id)}><Trash2 size={15}/></button></div>
-        <div className="part-edit"><label>Stock<select value={p.stockId} disabled={disabled} aria-label={`Stock for ${p.name}`} onChange={e=>updatePart(p.id,{stockId:e.target.value})}>{choices.map(s=><option key={s.id} value={s.id}>{stockLabel(s)}</option>)}</select></label><label className="quantity-label">Qty<input aria-label={`Quantity for ${p.name}`} type="number" min={1} max={500} step={1} value={p.quantity} disabled={disabled} onChange={e=>updatePart(p.id,{quantity:Number(e.target.value)})}/></label></div>
+        <div className="part-overview"><div className="part-thumb"><PartThumb part={p}/></div><div className="part-info"><span className="part-index">PART {String(index+1).padStart(2,'0')}</span><h3 title={p.name}>{p.name}</h3><p>{dimension(p.analysis.boundingBox.width)} ×<br/>{dimension(p.analysis.boundingBox.height)}</p></div>{/\.(dxf|step|stp)$/i.test(p.name)&&<Hint label="Export this part as DXF"><button type="button" className="part-dxf-action" disabled={disabled} aria-label={`Export ${p.name} as DXF`} onClick={()=>exportPart(p)}><Download size={12}/>DXF</button></Hint>}<Hint label="Remove part"><button className="icon-button delete-button" disabled={disabled} aria-label={`Remove ${p.name}`} onClick={()=>removePart(p.id)}><Trash2 size={15}/></button></Hint></div>
+        <div className="part-edit"><label>Stock<Select value={p.stockId} disabled={disabled} onValueChange={stockId=>updatePart(p.id,{stockId})}><SelectTrigger size="sm" aria-label={`Stock for ${p.name}`}><SelectValue/></SelectTrigger><SelectContent>{choices.map(s=><SelectItem key={s.id} value={s.id}>{stockLabel(s)}</SelectItem>)}</SelectContent></Select></label><label className="quantity-label">Qty<input aria-label={`Quantity for ${p.name}`} type="number" min={1} max={500} step={1} value={p.quantity} disabled={disabled} onChange={e=>updatePart(p.id,{quantity:Number(e.target.value)})}/></label></div>
         {measured!==undefined&&<p className={mismatch?'part-warning':'field-hint'}>STEP: {dimension(measured/25.4)}{mismatch?' — differs from selected stock. Profile stays unchanged.':''}</p>}
         {p.analysis.warnings.filter(w=>!w.startsWith('STEP thickness')).map((w,i)=><p className="field-hint" key={i}>{w}</p>)}
       </article>;
