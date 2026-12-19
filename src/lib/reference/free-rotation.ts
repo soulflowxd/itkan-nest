@@ -3,7 +3,7 @@ import type {NestOutline,NestPoint} from './nesting';
 export const normalizeRotation=(angle:number)=>((angle%360)+360)%360;
 const cross=(a:NestPoint,b:NestPoint,c:NestPoint)=>(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
 
-function convexHull(points:NestPoint[]):NestPoint[] {
+export function convexHull(points:NestPoint[]):NestPoint[] {
   const ordered=[...points].sort((a,b)=>a.x-b.x||a.y-b.y);
   const build=(list:NestPoint[])=>{
     const result:NestPoint[]=[];
@@ -61,14 +61,18 @@ export function freeRotationSeeds(outline:NestOutline,sheetWidth:number,sheetHei
 }
 
 /** Adaptive local search uses the live sheet's fit/collision score, not rounding. */
-export function refineFreeRotation<T>(initial:T,angleOf:(value:T)=>number,evaluate:(angle:number)=>T|null,better:(a:T,b:T)=>boolean):T {
+/**
+ * `evaluate` receives the value a trial must beat, so it can stop searching
+ * once nothing it could still find would.
+ */
+export function refineFreeRotation<T>(initial:T,angleOf:(value:T)=>number,evaluate:(angle:number,incumbent:T)=>T|null,better:(a:T,b:T)=>boolean):T {
   let best=initial;
   for(let step=12;step>0.000001;step/=3){
     for(let move=0;move<3;move++){
       const angle=angleOf(best);
       let next=best;
       for(const delta of [-step,step]){
-        const trial=evaluate(normalizeRotation(angle+delta));
+        const trial=evaluate(normalizeRotation(angle+delta),next);
         if(trial&&better(trial,next))next=trial;
       }
       if(next===best)break;

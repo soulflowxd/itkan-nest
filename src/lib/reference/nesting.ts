@@ -22,7 +22,7 @@
  * from geometry and adaptively refines them without a fixed angular increment.
  */
 
-import { freeRotationSeeds, refineFreeRotation } from './free-rotation.js';
+import { convexHull, freeRotationSeeds, refineFreeRotation } from './free-rotation.js';
 import { placementsConflict } from '../validate-sheet.js';
 
 export type NestPoint = { x: number; y: number };
@@ -269,7 +269,14 @@ function dilate(mask: Mask, radius: number): Mask {
  * collision-tested, so the search runs a word at a time rather than a cell at
  * a time, that is what buys the resolution and the exhaustive scan below.
  */
-type Bitmask = { w: number; h: number; words: number; bits: Uint32Array };
+type Bitmask = {
+  w: number; h: number; words: number; bits: Uint32Array;
+  /**
+   * Every run of set cells as (row, firstCol, length) triples, longest first.
+   * Only built for the padded masks the search places; see nextSpanFit.
+   */
+  spans?: Int32Array;
+};
 
 function toBitmask(mask: Mask): Bitmask {
   const words = (mask.w + 31) >> 5;
@@ -280,6 +287,67 @@ function toBitmask(mask: Mask): Bitmask {
     }
   }
   return { w: mask.w, h: mask.h, words, bits };
+}
+
+/** OR `src`'s row, shifted right by `shift` bits, into `dst` starting at word `dstStart`. */
+function orShiftedRow(dst: Uint32Array, dstStart: number, dstWords: number, src: Uint32Array, srcStart: number, srcWords: number, shift: number) {
+  const wordShift = shift >>> 5;
+  const bitShift = shift & 31;
+  for (let word = 0; word < srcWords; word += 1) {
+    const value = src[srcStart + word];
+    if (!value) continue;
+    const target = word + wordShift;
+    if (target < dstWords) dst[dstStart + target] |= value << bitShift;
+    if (bitShift && target + 1 < dstWords) dst[dstStart + target + 1] |= value >>> (32 - bitShift);
+  }
+}
+
+/**
+ * dilate() then toBitmask(), done on whole words: each set cell covers the
+ * (2r+1)-square whose lower-left corner it is, in a mask grown by r on every
+ * side, exactly as dilate's sliding windows do.
+ */
+function dilateBits(mask: Bitmask, radius: number): Bitmask {
+  if (radius <= 0) return mask;
+  const w = mask.w + radius * 2;
+  const h = mask.h + radius * 2;
+  const words = (w + 31) >> 5;
+  const horizontal = new Uint32Array(words * mask.h);
+  for (let row = 0; row < mask.h; row += 1) {
+    for (let shift = 0; shift <= radius * 2; shift += 1) {
+      orShiftedRow(horizontal, row * words, words, mask.bits, row * mask.words, mask.words, shift);
+    }
+  }
+  const bits = new Uint32Array(words * h);
+  for (let row = 0; row < mask.h; row += 1) {
+    const source = row * words;
+    for (let offset = 0; offset <= radius * 2; offset += 1) {
+      const target = (row + offset) * words;
+      for (let word = 0; word < words; word += 1) bits[target + word] |= horizontal[source + word];
+    }
+  }
+  return { w, h, words, bits };
+}
+
+/** The mask's horizontal runs, longest first: those reject a spot soonest. */
+function withSpans(mask: Bitmask): Bitmask {
+  const runs: [number, number, number][] = [];
+  for (let row = 0; row < mask.h; row += 1) {
+    let start = -1;
+    for (let col = 0; col <= mask.w; col += 1) {
+      const on = col < mask.w && (mask.bits[row * mask.words + (col >> 5)] >>> (col & 31)) & 1;
+      if (on && start < 0) start = col;
+      else if (!on && start >= 0) {
+        runs.push([row, start, col - start]);
+        start = -1;
+      }
+    }
+  }
+  // Neighbouring rows tend to pass or fail together, so ties are scattered
+  // over the mask's height (golden-ratio order) to reject a spot sooner.
+  const scatter = (row: number) => (row * 0.6180339887498949) % 1;
+  runs.sort((a, b) => b[2] - a[2] || scatter(a[0]) - scatter(b[0]) || a[0] - b[0]);
+  return { ...mask, spans: Int32Array.from(runs.flat()) };
 }
 
 type Sheet = {
@@ -296,7 +364,82 @@ type Sheet = {
   hasCutouts: boolean;
   /** Bounding box of everything placed so far, used to score tightness. */
   used: { minCol: number; minRow: number; maxCol: number; maxRow: number } | null;
+  /**
+   * For each cell, how many cells from it rightward are still open, meaning
+   * free or cutout space. A spot can only work if every run of the part's
+   * mask lies on open cells, so one lookup per run rejects most spots, and
+   * the blocking cell it finds says how far the scan may jump; see nextSpanFit.
+   */
+  runs: Uint16Array;
+  /** Longest open run in each row, so a whole row of spots can be ruled out at once. */
+  rowMax: Uint16Array;
+  /** Open cells in each row, and in all, for the search's area bound. */
+  rowOpen: Uint16Array;
+  openCells: number;
 };
+
+/** Spans checked per row before scanning it; the longest, spread over the mask. */
+const ROW_CHECK_SPANS = 24;
+
+/**
+ * False when some run of the mask is longer than every open stretch of the
+ * sheet row it would sit on, so no column of this origin row can work.
+ */
+function rowCanHold(sheet: Sheet, spans: Int32Array, row: number) {
+  const end = Math.min(spans.length, ROW_CHECK_SPANS * 3);
+  for (let index = 0; index < end; index += 3) {
+    if (sheet.rowMax[row + spans[index]] < spans[index + 2]) return false;
+  }
+  return true;
+}
+
+/** Recompute the open-run lengths of rows [from, to). */
+function refreshRuns(sheet: Sheet, from: number, to: number) {
+  const { w, words } = sheet.grid;
+  const grid = sheet.grid.bits;
+  const cutouts = sheet.cutouts.bits;
+  for (let row = from; row < to; row += 1) {
+    let run = 0;
+    let longest = 0;
+    let open = 0;
+    const base = row * words;
+    for (let col = w - 1; col >= 0; col -= 1) {
+      const word = base + (col >> 5);
+      const bit = 1 << (col & 31);
+      run = !(grid[word] & bit) || cutouts[word] & bit ? run + 1 : 0;
+      sheet.runs[row * w + col] = run;
+      if (run > longest) longest = run;
+      if (run) open += 1;
+    }
+    sheet.rowMax[row] = longest;
+    sheet.openCells += open - sheet.rowOpen[row];
+    sheet.rowOpen[row] = open;
+  }
+}
+
+/**
+ * The first origin column from `col` to `lastCol` in `row` at which every run
+ * of the mask lands on open cells, or -1. A spot that passes is exactly one
+ * whose whole mask is free or cutout space, so with no cutouts on the sheet
+ * it needs no further test. When a run falls short, the cell that ended its
+ * open stretch would sit under that same run at every origin up to it, so the
+ * scan resumes just past it rather than one column on.
+ */
+function nextSpanFit(sheet: Sheet, spans: Int32Array, row: number, col: number, lastCol: number): number {
+  const runs = sheet.runs;
+  const w = sheet.grid.w;
+  outer: while (col <= lastCol) {
+    for (let index = 0; index < spans.length; index += 3) {
+      const open = runs[(row + spans[index]) * w + col + spans[index + 1]];
+      if (open < spans[index + 2]) {
+        col += open + 1;
+        continue outer;
+      }
+    }
+    return col;
+  }
+  return -1;
+}
 
 function fits(sheet: Bitmask, mask: Bitmask, originCol: number, originRow: number) {
   if (originCol + mask.w > sheet.w || originRow + mask.h > sheet.h) return false;
@@ -386,11 +529,25 @@ const acceptSpot: (col: number, row: number) => boolean = () => true;
  * `from` is a spot, as row * width + col, known to be no later than the first
  * one that fits, so the scan can start there; see SearchMemo.
  */
-function findBottomLeft(sheet: Sheet, mask: Bitmask, from = 0, exact = acceptSpot): Spot | null {
-  const startRow = Math.floor(from / sheet.grid.w);
+function findBottomLeft(sheet: Sheet, mask: Bitmask, from = 0, exact = acceptSpot, limit = Infinity): Spot | null {
+  const w = sheet.grid.w;
+  const lastCol = w - mask.w;
+  if (lastCol < 0) return null;
+  const spans = mask.spans!;
+  const startRow = Math.floor(from / w);
   for (let row = startRow; row + mask.h <= sheet.grid.h; row += 1) {
-    for (let col = row === startRow ? from % sheet.grid.w : 0; col + mask.w <= sheet.grid.w; col += 1) {
-      if (canPlace(sheet, mask, col, row) && exact(col,row)) return { col, row, cost: row * sheet.grid.w + col };
+    // `limit` is the cost of a spot the caller already holds; nothing past it
+    // in scan order can beat it, so the scan stops there.
+    if (row * w > limit) return null;
+    if (!rowCanHold(sheet, spans, row)) continue;
+    let col = row === startRow ? from % w : 0;
+    while (col <= lastCol) {
+      col = nextSpanFit(sheet, spans, row, col, lastCol);
+      if (col < 0) break;
+      const cost = row * w + col;
+      if (cost > limit) return null;
+      if ((!sheet.hasCutouts || canPlace(sheet, mask, col, row)) && exact(col, row)) return { col, row, cost };
+      col += 1;
     }
   }
   return null;
@@ -403,32 +560,45 @@ function findBottomLeft(sheet: Sheet, mask: Bitmask, from = 0, exact = acceptSpo
  *, tighter to look at, but it can leave an L-shaped remainder too narrow for
  * the next part. Which of the two wins depends on the parts, so both run.
  */
-function findTightest(sheet: Sheet, mask: Bitmask, from = 0, exact = acceptSpot): Spot | null {
+function findTightest(sheet: Sheet, mask: Bitmask, from = 0, exact = acceptSpot, limit = Infinity): Spot | null {
   void from;
+  const lastCol = sheet.grid.w - mask.w;
+  if (lastCol < 0) return null;
+  const spans = mask.spans!;
   let best: Spot | null = null;
+  // Before anything is found, only spots no costlier than the caller's
+  // `limit` could replace what it already holds; after, only cheaper ones.
+  const tooCostly = (cost: number) => (best ? cost >= best.cost : cost > limit);
   for (let row = 0; row + mask.h <= sheet.grid.h; row += 1) {
     const rowMin=Math.min(sheet.used?.minRow??row,row);
     const rowMax=Math.max(sheet.used?.maxRow??row+mask.h-1,row+mask.h-1);
     const minWidth=Math.max(mask.w,sheet.used?sheet.used.maxCol-sheet.used.minCol+1:0);
-    if(best&&(rowMax-rowMin+1)*minWidth>=best.cost){
+    if(tooCostly((rowMax-rowMin+1)*minWidth)){
       if(row>=(sheet.used?.minRow??0))break;
       continue;
     }
-    for (let col = 0; col + mask.w <= sheet.grid.w; col += 1) {
+    if (!rowCanHold(sheet, spans, row)) continue;
+    let col = 0;
+    while (col <= lastCol) {
+      // Columns skipped here cannot hold the mask at all, so the cost cut
+      // below still sees every column that could win, in the same order.
+      col = nextSpanFit(sheet, spans, row, col, lastCol);
+      if (col < 0) break;
       const minCol = Math.min(sheet.used?.minCol ?? col, col);
       const minRow = Math.min(sheet.used?.minRow ?? row, row);
       const maxCol = Math.max(sheet.used?.maxCol ?? col + mask.w - 1, col + mask.w - 1);
       const maxRow = Math.max(sheet.used?.maxRow ?? row + mask.h - 1, row + mask.h - 1);
       const cost = (maxCol - minCol + 1) * (maxRow - minRow + 1);
       // Ties go to the lower, more-left position already held.
-      if (best && cost >= best.cost) {
+      if (tooCostly(cost)) {
         // Past the occupied left edge the envelope can only grow. All later
         // columns have the same or worse cost, so skip the rest of this row.
         if(col>=(sheet.used?.minCol??0))break;
+        col += 1;
         continue;
       }
-      if (!canPlace(sheet, mask, col, row) || !exact(col,row)) continue;
-      best = { col, row, cost };
+      if ((!sheet.hasCutouts || canPlace(sheet, mask, col, row)) && exact(col, row)) best = { col, row, cost };
+      col += 1;
     }
   }
   return best;
@@ -437,7 +607,8 @@ function findTightest(sheet: Sheet, mask: Bitmask, from = 0, exact = acceptSpot)
 type Strategy = {
   /** Angles a contoured part may be turned to. */
   rotations: number[];
-  find: (sheet: Sheet, mask: Bitmask, from: number, exact: (col: number, row: number) => boolean) => Spot | null;
+  /** `limit`: a spot costing more than this is of no use to the caller. */
+  find: (sheet: Sheet, mask: Bitmask, from: number, exact: (col: number, row: number) => boolean, limit?: number) => Spot | null;
   /**
    * Whether the spot found is the first that fits in scan order, so the next
    * search for the same mask on the same sheet may start from it.
@@ -487,15 +658,26 @@ type Candidate = {
    */
   footprint: Bitmask;
   /**
-   * The part's cutout interiors. Offered to later parts as space they may sit
-   * wholly inside, never as space they may merely avoid colliding with.
+   * The part's cutout interiors, and whether it has any worth offering at
+   * all. Offered to later parts as space they may sit wholly inside, never as
+   * space they may merely avoid colliding with. Built on first use: only a
+   * candidate that is actually placed needs them, and free rotation tries
+   * many that never are.
    */
-  cutouts: Bitmask;
-  /** Whether this part has any cutout worth offering at all. */
-  hasCutouts: boolean;
+  holes: () => { cutouts: Bitmask; hasCutouts: boolean };
   padding: number;
 };
 
+
+/** How a search pass may be cut short and what it may share; see bestPack. */
+type PassControl = {
+  /** Give up once the pass would need more sheets than this. */
+  ceiling?: number;
+  /** Rasterised orientations shared between passes over the same parts. */
+  cache?: Map<string, Candidate[]>;
+  /** Material area of a part, for the area bound. */
+  areaOf?: (part: NestPart) => number;
+};
 
 /** Pack every unit with one strategy. Cheap enough to run several times. */
 function packWith(
@@ -504,7 +686,21 @@ function packWith(
   cell: number,
   stock: NestStock[],
   fresh: NestStock,
-  gapCells: number, options: NestOptions): NestResult {
+  gapCells: number, options: NestOptions): NestResult;
+function packWith(
+  strategy: Strategy,
+  units: NestPart[],
+  cell: number,
+  stock: NestStock[],
+  fresh: NestStock,
+  gapCells: number, options: NestOptions, control: PassControl): NestResult | null;
+function packWith(
+  strategy: Strategy,
+  units: NestPart[],
+  cell: number,
+  stock: NestStock[],
+  fresh: NestStock,
+  gapCells: number, options: NestOptions, control: PassControl = {}): NestResult | null {
   const marginCells = Math.ceil(options.marginIn / cell);
 
   /** Grid dimensions for a sheet, inset by the margin kept clear of its edge. */
@@ -530,6 +726,10 @@ function packWith(
       cutouts: { w: cols, h: rows, words, bits: new Uint32Array(words * rows) },
       hasCutouts: false,
       used: null,
+      runs: new Uint16Array(Math.max(0, cols) * Math.max(0, rows)),
+      rowMax: new Uint16Array(Math.max(0, rows)),
+      rowOpen: new Uint16Array(Math.max(0, rows)),
+      openCells: 0,
     };
     if (cols <= 0 || rows <= 0) return sheet;
 
@@ -540,7 +740,10 @@ function packWith(
       const top = Math.min(rows,Math.ceil((area.y+area.height-options.marginIn)/cell));
       for(let row=bottom;row<top;row++)for(let col=left;col<right;col++)sheet.grid.bits[row*words+(col>>5)]|=1<<(col&31);
     }
-    if (!spec.usable?.length) return sheet;
+    if (!spec.usable?.length) {
+      refreshRuns(sheet, 0, rows);
+      return sheet;
+    }
 
     // The grid's (0,0) is MARGIN_IN into the sheet, so shift the region to match.
     const shifted = spec.usable.map((loop) => loop.map((point) => ({ x: point.x - options.marginIn, y: point.y - options.marginIn })));
@@ -551,12 +754,13 @@ function packWith(
         sheet.grid.bits[row * words + (col >> 5)] |= 1 << (col & 31);
       }
     }
+    refreshRuns(sheet, 0, rows);
     return sheet;
   }
 
   // One part may appear many times; rasterising it once per rotation and
   // reusing that keeps the cost proportional to distinct parts, not units.
-  const candidateCache = new Map<string, Candidate[]>();
+  const candidateCache = control.cache ?? new Map<string, Candidate[]>();
   function candidateAt(part: NestPart, rotationDeg: number): Candidate {
       const base = part.outline?.length ? part.outline : rectOutline(part.widthIn, part.heightIn);
       const outline = rotateOutline(base, rotationDeg);
@@ -565,39 +769,42 @@ function packWith(
       // is consumed when the part is cut. The material raster is only needed
       // to work out which of those cells are cutouts.
       const footprint = rasterize([outerLoop(outline)], cell);
-      /*
-       * Cutout space, eroded by the clearance gap so a part nested inside can
-       * never come closer than GAP_IN to the cut path around it. Erosion is
-       * dilation of the complement, done here by growing the material and
-       * subtracting it.
-       */
-      const cutouts: Mask = { w: footprint.w, h: footprint.h, cells: new Uint8Array(footprint.cells.length) };
-      let cutoutCells = 0;
-      // Build hole masks only when cutout nesting is enabled, since automatic
-      // free rotation evaluates many candidates.
-      if (options.allowInsideHoles && outline.length > 1) {
-        const material = rasterize(outline, cell, footprint);
-        const grownMaterial = dilate(material, gapCells);
-        for (let row = 0; row < footprint.h; row += 1) {
-          for (let col = 0; col < footprint.w; col += 1) {
-            const index = row * footprint.w + col;
-            const grown = grownMaterial.cells[(row + gapCells) * grownMaterial.w + (col + gapCells)];
-            if (footprint.cells[index] && !grown) {
-              cutouts.cells[index] = 1;
-              cutoutCells += 1;
+      const footprintBits = toBitmask(footprint);
+      let holes: { cutouts: Bitmask; hasCutouts: boolean } | undefined;
+      const buildHoles = () => {
+        /*
+         * Cutout space, eroded by the clearance gap so a part nested inside can
+         * never come closer than GAP_IN to the cut path around it. Erosion is
+         * dilation of the complement, done here by growing the material and
+         * subtracting it.
+         */
+        const cutouts: Mask = { w: footprint.w, h: footprint.h, cells: new Uint8Array(footprint.cells.length) };
+        let cutoutCells = 0;
+        // Only when cutout nesting is enabled and the part has an inner loop.
+        if (options.allowInsideHoles && outline.length > 1) {
+          const material = rasterize(outline, cell, footprint);
+          const grownMaterial = dilate(material, gapCells);
+          for (let row = 0; row < footprint.h; row += 1) {
+            for (let col = 0; col < footprint.w; col += 1) {
+              const index = row * footprint.w + col;
+              const grown = grownMaterial.cells[(row + gapCells) * grownMaterial.w + (col + gapCells)];
+              if (footprint.cells[index] && !grown) {
+                cutouts.cells[index] = 1;
+                cutoutCells += 1;
+              }
             }
           }
         }
-      }
+        return { cutouts: toBitmask(cutouts), hasCutouts: options.allowInsideHoles && cutoutCells > 0 };
+      };
       return {
         rotationDeg,
         outline,
         width,
         height,
-        footprint: toBitmask(footprint),
-        cutouts: toBitmask(cutouts),
-        hasCutouts: options.allowInsideHoles && cutoutCells > 0,
-        padded: toBitmask(dilate(footprint, gapCells)),
+        footprint: footprintBits,
+        holes: () => (holes ??= buildHoles()),
+        padded: withSpans(dilateBits(footprintBits, gapCells)),
         padding: gapCells,
       };
   }
@@ -627,6 +834,10 @@ function packWith(
   const placements: NestPlacement[] = [];
   const unplaced: NestPart[] = [];
 
+  // Material still to place, for the area bound below.
+  let remainingArea = control.ceiling !== undefined && control.areaOf ? units.reduce((sum, unit) => sum + control.areaOf!(unit), 0) : 0;
+  const freshCells = (() => { const { cols, rows } = sheetGrid(fresh); return cols * rows; })();
+
   for (const unit of units) {
     const candidates = candidatesFor(unit);
     /*
@@ -637,6 +848,7 @@ function packWith(
     const largest = sheetGrid(fresh);
     if (!candidates.some((c) => c.padded.w <= largest.cols && c.padded.h <= largest.rows)) {
       unplaced.push(unit);
+      if (control.areaOf) remainingArea -= control.areaOf(unit);
       continue;
     }
 
@@ -645,6 +857,18 @@ function packWith(
     // is filled before a new sheet is started; the memo keeps this cheap.
     for (let sheetIndex = 0; sheetIndex <= sheets.length && !placed; sheetIndex += 1) {
       if (sheetIndex === sheets.length) {
+        if (control.ceiling !== undefined) {
+          // A pass already as many sheets in as the best one cannot beat it.
+          if (sheets.length >= control.ceiling) return null;
+          // Nor can one whose remaining parts outweigh all the room it has
+          // left: open space on its sheets plus the sheets it may still open.
+          // (nest-pack's lower bound; it only abandons passes, never a layout.)
+          if (control.areaOf) {
+            const openCells = sheets.reduce((sum, open) => sum + open.openCells, 0);
+            const room = (openCells + (control.ceiling - sheets.length) * freshCells) * cell * cell;
+            if (remainingArea > room * (1 + 1e-9)) return null;
+          }
+        }
         /*
          * Open the next sheet: inventory first, in the order the caller gave
          * (smallest usable area first, so big stock is preserved), and only
@@ -677,9 +901,16 @@ function packWith(
         const key = `${sheetIndex}:${unit.id}:${index}`;
         const known = memo.get(key);
         if (known === -1) continue;
-        const spot = strategy.find(sheet, candidate.padded, strategy.resumable ? known ?? 0 : 0, exactFit(candidate));
+        // Once an orientation has a spot, another can only win at the same
+        // cost or lower, so its search may stop there.
+        const limit = best ? best.cost : Infinity;
+        const from = strategy.resumable ? known ?? 0 : 0;
+        if (from > limit) continue;
+        const spot = strategy.find(sheet, candidate.padded, from, exactFit(candidate), limit);
         if (!spot) {
-          memo.set(key, -1);
+          // Nothing before `limit` means the first fit, if any, lies past it.
+          if (limit === Infinity) memo.set(key, -1);
+          else if (strategy.resumable) memo.set(key, limit + 1);
           continue;
         }
         if (strategy.resumable) memo.set(key, spot.cost);
@@ -691,9 +922,16 @@ function packWith(
       if (!best) continue;
 
       if (options.freeRotation) {
-        const refined = refineFreeRotation(best, fit => fit.candidate.rotationDeg, angle => {
-          const candidate = candidateAt(unit, angle);
-          const spot = strategy.find(sheet, candidate.padded, 0, exactFit(candidate));
+        // The walk revisits angles as it steps back and forth.
+        const tried = new Map<number, Candidate>();
+        const refined = refineFreeRotation(best, fit => fit.candidate.rotationDeg, (angle, incumbent) => {
+          let candidate = tried.get(angle);
+          if (!candidate) {
+            candidate = candidateAt(unit, angle);
+            tried.set(angle, candidate);
+          }
+          // A trial only replaces the incumbent at its cost or lower.
+          const spot = strategy.find(sheet, candidate.padded, 0, exactFit(candidate), incumbent.cost);
           return spot ? {candidate, ...spot} : null;
         }, betterFit);
         if (refined !== best) {
@@ -718,10 +956,12 @@ function packWith(
        */
       stamp(sheet.grid, best.candidate.footprint, solidCol, solidRow);
       stamp(sheet.cutouts, best.candidate.footprint, solidCol, solidRow, true);
-      if (best.candidate.hasCutouts) {
-        stamp(sheet.cutouts, best.candidate.cutouts, solidCol, solidRow);
+      const holes = best.candidate.holes();
+      if (holes.hasCutouts) {
+        stamp(sheet.cutouts, holes.cutouts, solidCol, solidRow);
         sheet.hasCutouts = true;
       }
+      refreshRuns(sheet, solidRow, solidRow + best.candidate.footprint.h);
       sheet.used = {
         minCol: Math.min(sheet.used?.minCol ?? solidCol, solidCol),
         minRow: Math.min(sheet.used?.minRow ?? solidRow, solidRow),
@@ -746,6 +986,7 @@ function packWith(
     }
 
     if (!placed) unplaced.push(unit);
+    if (control.areaOf) remainingArea -= control.areaOf(unit);
   }
 
   return { sheetsUsed: sheets.length, placements, unplaced };
@@ -759,10 +1000,17 @@ function packWith(
  */
 function nestScore(result: NestResult) {
   let spread = 0;
+  // How far up the last sheet its parts reach. Every earlier sheet is used
+  // up either way, so on a multi-sheet nest this is the material it actually
+  // saves: a lower top edge leaves a whole-width offcut (nest-bench's "sheets
+  // of material"). One sheet keeps the tightness tie-break alone, as before.
+  let lastTop = 0;
   for (const placement of result.placements) {
     spread += (placement.x + placement.width) * (placement.y + placement.height);
+    if (result.sheetsUsed > 1 && placement.sheetIndex === result.sheetsUsed - 1) lastTop = Math.max(lastTop, placement.y + placement.height);
   }
-  return [result.unplaced.length, result.sheetsUsed, spread];
+  // Rounded to a hundredth of an inch so near-equal tops fall through to spread.
+  return [result.unplaced.length, result.sheetsUsed, Math.round(lastTop * 100), spread];
 }
 
 /** Lexicographic compare of two scores: earlier terms dominate later ones. */
@@ -781,7 +1029,11 @@ function isBetter(score: number[], incumbent: number[]) {
  * into a full sheet, which is what keeps a rack from filling with remnants.
  * Once inventory runs out, fresh sheets are opened without limit.
  */
-export type NestOptions = { marginIn: number; gapIn: number; rotations?: number[]; allowInsideHoles: boolean; freeRotation?: boolean };
+export type NestOptions = {
+  marginIn: number; gapIn: number; rotations?: number[]; allowInsideHoles: boolean; freeRotation?: boolean;
+  /** Extra time, in ms, to spend trying other part orders; 0 turns it off. */
+  searchMs?: number;
+};
 export function nestOntoStock(parts: NestPart[], stock: NestStock[], fresh: NestStock, overrides: Partial<NestOptions> = {}): NestResult {
   const options: NestOptions = {marginIn: MARGIN_IN, gapIn: GAP_IN, allowInsideHoles: true, ...overrides};
   const largestEdge = Math.max(
@@ -803,8 +1055,10 @@ export function nestOntoStock(parts: NestPart[], stock: NestStock[], fresh: Nest
    */
   let best: NestResult | null = null;
   let bestScore: number[] | null = null;
-  for (const cell of [Math.max(options.gapIn / CELLS_PER_GAP, largestEdge / MAX_GRID), largestEdge / COARSE_GRID]) {
-    const result = nestAtCell(units, stock, fresh, cell, options);
+  const cells = [Math.max(options.gapIn / CELLS_PER_GAP, largestEdge / MAX_GRID), largestEdge / COARSE_GRID];
+  for (const [index, cell] of cells.entries()) {
+    // Only the fine cell searches further orders: it is the one that wins.
+    const result = nestAtCell(units, stock, fresh, cell, options, index === 0);
     const score = nestScore(result);
     if (!bestScore || isBetter(score, bestScore)) {
       best = result;
@@ -819,7 +1073,7 @@ export function nestOntoStock(parts: NestPart[], stock: NestStock[], fresh: Nest
  * masks are rasterised once and must line up with whichever sheet they are
  * tested against.
  */
-function nestAtCell(units: NestPart[], stock: NestStock[], fresh: NestStock, cell: number, options: NestOptions): NestResult {
+function nestAtCell(units: NestPart[], stock: NestStock[], fresh: NestStock, cell: number, options: NestOptions, explore = false): NestResult {
   const marginCells = Math.ceil(options.marginIn / cell);
   // Rounded up, so the gap is never less than GAP_IN; the allowance stops a
   // float like 3.0000000000000004 from rounding up to a whole extra cell.
@@ -842,7 +1096,7 @@ function nestAtCell(units: NestPart[], stock: NestStock[], fresh: NestStock, cel
   let stockLeft = stock;
   let freshOpened = 0;
   for (let start = 0; start < units.length; start += MAX_UNITS) {
-    const pass = bestPack(units.slice(start, start + MAX_UNITS), cell, stockLeft, fresh, gapCells, options);
+    const pass = bestPack(units.slice(start, start + MAX_UNITS), cell, stockLeft, fresh, gapCells, options, explore);
     for (const placement of pass.placements) {
       combined.placements.push({
         ...placement,
@@ -860,24 +1114,155 @@ function nestAtCell(units: NestPart[], stock: NestStock[], fresh: NestStock, cel
   return combined;
 }
 
-/** One pass: every strategy on the same units, keeping the best result. */
-function bestPack(units: NestPart[], cell: number, stock: NestStock[], fresh: NestStock, gapCells: number, options: NestOptions): NestResult {
+/**
+ * One pass: every strategy on the same units, keeping the best result, then,
+ * with `explore`, the winning strategy again on other part orders.
+ *
+ * A greedy packer is only as good as the order it is fed, and no single order
+ * wins on every job, which is why nest-pack runs many passes and keeps the
+ * best. The group's whole nest stays within options.searchMs, and each pass is abandoned as soon as it
+ * provably needs more sheets than the best so far, and a pass only replaces
+ * the incumbent when it scores strictly better, so exploring can never make a
+ * nest worse than the plain biggest-first one it starts from.
+ */
+function bestPack(units: NestPart[], cell: number, stock: NestStock[], fresh: NestStock, gapCells: number, options: NestOptions, explore = false): NestResult {
+  const started = performance.now();
   let best: NestResult | null = null;
   let bestScore: number[] | null = null;
+  let winner: Strategy | null = null;
   // A long queue is already slow to pack once; trying every strategy on it
   // would put seconds onto the page render for a marginal density gain.
   // With explicit angles, the third strategy repeats the first exactly: its
   // only difference was its angle list. Don't repeat a costly fine-angle run.
   const strategies = units.length > MULTI_STRATEGY_LIMIT ? STRATEGIES.slice(0, 1) : options.rotations ? STRATEGIES.slice(0, 2) : STRATEGIES;
+  // How long a full pass with the winning strategy took, so a pass that
+  // could not finish inside the budget is never started; see below.
+  let passMs = 0;
   for (const strategy of strategies) {
-    const result = packWith({...strategy, rotations: options.rotations ?? strategy.rotations}, units, cell, stock, fresh, gapCells, options);
+    const configured = {...strategy, rotations: options.rotations ?? strategy.rotations};
+    const passStart = performance.now();
+    const result = packWith(configured, units, cell, stock, fresh, gapCells, options);
+    const elapsed = performance.now() - passStart;
     const score = nestScore(result);
     if (!bestScore || isBetter(score, bestScore)) {
+      best = result;
+      bestScore = score;
+      winner = configured;
+      passMs = elapsed;
+    }
+  }
+  const budget = options.searchMs ?? DEFAULT_SEARCH_MS;
+  if (!explore || budget <= 0 || units.length < 2 || !best!.placements.length) return best!;
+
+  // Parts the base pass could not place at all are too big for any sheet;
+  // they need no room, so they must not count towards the area bound.
+  const tooBig = new Set(best!.unplaced.map((part) => part.id));
+  const metrics = partMetrics(units);
+  const areaOf = (part: NestPart) => (tooBig.has(part.id) ? 0 : metrics.get(part.id)!.area);
+  const shared = new Map<string, Candidate[]>();
+  for (const order of explorationOrders(units, metrics)) {
+    // The budget covers the whole group, plain passes included, and a pass is
+    // only started if one as long as the winning plain pass would still end
+    // inside it. Checking the clock alone let a late pass run a whole pass over.
+    if (performance.now() - started + passMs > budget) break;
+    const result = packWith(winner!, order, cell, stock, fresh, gapCells, options, { ceiling: best!.sheetsUsed, cache: shared, areaOf });
+    if (!result) continue;
+    const score = nestScore(result);
+    if (isBetter(score, bestScore!)) {
       best = result;
       bestScore = score;
     }
   }
   return best!;
+}
+
+/** Extra search time per material group, after the plain passes; see bestPack. */
+const DEFAULT_SEARCH_MS = 2500;
+
+type PartMetrics = { area: number; hullScore: number; longest: number; box: number };
+
+/** Per distinct part: material area, hull area times diameter, longest side, box area. */
+function partMetrics(units: NestPart[]) {
+  const metrics = new Map<string, PartMetrics>();
+  for (const part of units) {
+    if (metrics.has(part.id)) continue;
+    const outline = part.outline?.length ? part.outline : rectOutline(part.widthIn, part.heightIn);
+    const outer = outerLoop(outline);
+    const holes = outline.filter((loop) => loop !== outer).reduce((sum, loop) => sum + loopArea(loop), 0);
+    const hull = convexHull(outer);
+    metrics.set(part.id, {
+      area: Math.max(0, loopArea(outer) - holes),
+      hullScore: loopArea(hull) * hullDiameter(hull),
+      longest: Math.max(part.widthIn, part.heightIn),
+      box: part.widthIn * part.heightIn,
+    });
+  }
+  return metrics;
+}
+
+/**
+ * Widest distance across a convex polygon, by rotating calipers: linear in
+ * its corners. A densely drawn round part has every point on its hull, so
+ * comparing all pairs would cost seconds on an outline of thousands.
+ */
+function hullDiameter(hull: NestPoint[]) {
+  const n = hull.length;
+  const distance = (a: NestPoint, b: NestPoint) => Math.hypot(a.x - b.x, a.y - b.y);
+  if (n < 2) return 0;
+  if (n === 2) return distance(hull[0], hull[1]);
+  const twiceArea = (a: NestPoint, b: NestPoint, c: NestPoint) => Math.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+  let diameter = 0;
+  let far = 1;
+  for (let i = 0; i < n; i += 1) {
+    const a = hull[i];
+    const b = hull[(i + 1) % n];
+    // The corner furthest from edge ab only moves forward as the edge does.
+    while (twiceArea(a, b, hull[(far + 1) % n]) > twiceArea(a, b, hull[far])) far = (far + 1) % n;
+    diameter = Math.max(diameter, distance(a, hull[far]), distance(b, hull[far]));
+  }
+  return diameter;
+}
+
+/** Small deterministic generator, so the same job always nests the same way. */
+function seededRandom(seed: number) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Part orders worth trying after biggest-box-first, most promising first:
+ * nest-pack's convex hull area times diameter, longest side, true material
+ * area, then box area with growing random jitter so near-equal parts swap
+ * places. Ties keep input order. Orders identical to one already tried are
+ * skipped.
+ */
+function explorationOrders(units: NestPart[], metrics: Map<string, PartMetrics>): NestPart[][] {
+  const seen = new Set<string>([units.map((unit) => unit.id).join('\n')]);
+  const orders: NestPart[][] = [];
+  const add = (key: (part: NestPart, index: number) => number) => {
+    const order = units.map((part, index) => ({ part, index, key: key(part, index) }))
+      .sort((a, b) => b.key - a.key || a.index - b.index)
+      .map((entry) => entry.part);
+    const signature = order.map((unit) => unit.id).join('\n');
+    if (seen.has(signature)) return;
+    seen.add(signature);
+    orders.push(order);
+  };
+  add((part) => metrics.get(part.id)!.hullScore);
+  add((part) => metrics.get(part.id)!.longest);
+  add((part) => metrics.get(part.id)!.area);
+  for (let pass = 1; pass <= 12; pass += 1) {
+    const random = seededRandom(0x9e3779b9 * pass);
+    const spread = Math.min(0.8, 0.15 * pass);
+    add((part) => metrics.get(part.id)!.box * (1 + spread * (random() - 0.5)));
+  }
+  return orders;
 }
 
 /**

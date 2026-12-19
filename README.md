@@ -95,6 +95,15 @@ this is numerical search precision, not a manufacturing accuracy guarantee.
 The workspace always uses free rotation, including when opening older projects.
 Each imported part waits for an explicit material, thickness and color choice.
 
+After the usual biggest-first nest, each material group spends up to about
+2.5 seconds trying other part orders (ideas from the MIT-licensed
+[nest-pack](https://github.com/ItsJupiter21/nest-pack)). A pass stops as soon
+as it would need more sheets than the best layout so far, and a result is kept
+only when it uses fewer sheets or, on a multi-sheet nest, less of the last
+sheet. The same job always gives the same layout unless a slow device runs out
+of search time. Run `bun run bench` to time the nester on a set of sample jobs
+and print sheets, material used, and validation errors for each.
+
 ## Materials
 
 | Stock | Thickness, inches (mm) | Default sheet, inches (mm) |
