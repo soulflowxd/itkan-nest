@@ -484,3 +484,45 @@ describe("long runs", () => {
     expect(result.placements[0].orderId).toBe("order-1");
   });
 });
+
+describe("order search", () => {
+  // Mixed sizes that need more than one sheet, where part order matters.
+  const job = [box("long", 11, 2.5, 6), box("square", 5, 5, 6), box("tab", 3, 1.5, 10), box("strip", 9, 1, 6)];
+  const lastTop = (result: ReturnType<typeof nestParts>) => Math.max(...result.placements
+    .filter((placement) => placement.sheetIndex === result.sheetsUsed - 1)
+    .map((placement) => placement.y + placement.height));
+
+  it("never needs more sheets or more of the last sheet than the plain pass", () => {
+    const plain = nestParts(job, 16, 16, { searchMs: 0 });
+    const searched = nestParts(job, 16, 16);
+    expect(searched.unplaced).toHaveLength(0);
+    expect(searched.placements).toHaveLength(plain.placements.length);
+    expect(searched.sheetsUsed).toBeLessThanOrEqual(plain.sheetsUsed);
+    if (searched.sheetsUsed === plain.sheetsUsed && plain.sheetsUsed > 1) {
+      expect(lastTop(searched)).toBeLessThanOrEqual(lastTop(plain) + 0.01);
+    }
+  });
+
+  it("gives the same nest every time for the same job", () => {
+    const strip = (result: ReturnType<typeof nestParts>) => result.placements.map((p) => [p.partId, p.sheetIndex, p.x, p.y, p.rotationDeg]);
+    expect(strip(nestParts(job, 16, 16))).toEqual(strip(nestParts(job, 16, 16)));
+  });
+
+  it("keeps every searched placement apart and on its sheet", () => {
+    const result = nestParts(job, 16, 16);
+    for (const placement of result.placements) {
+      expect(placement.x).toBeGreaterThanOrEqual(0.25 - 1e-9);
+      expect(placement.y).toBeGreaterThanOrEqual(0.25 - 1e-9);
+      expect(placement.x + placement.width).toBeLessThanOrEqual(16 - 0.25 + 1e-9);
+      expect(placement.y + placement.height).toBeLessThanOrEqual(16 - 0.25 + 1e-9);
+    }
+    for (const [i, a] of result.placements.entries()) {
+      for (const b of result.placements.slice(i + 1)) {
+        if (a.sheetIndex !== b.sheetIndex) continue;
+        const apart = a.x + a.width + 0.2 - 1e-9 <= b.x || b.x + b.width + 0.2 - 1e-9 <= a.x
+          || a.y + a.height + 0.2 - 1e-9 <= b.y || b.y + b.height + 0.2 - 1e-9 <= a.y;
+        expect(apart).toBe(true);
+      }
+    }
+  });
+});

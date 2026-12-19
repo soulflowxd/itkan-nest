@@ -11,7 +11,8 @@
     "lint": "eslint .",
     "test": "vitest run",
     "preview": "vite preview --host 127.0.0.1",
-    "samples": "tsx scripts/generate-samples.ts"
+    "samples": "tsx scripts/generate-samples.ts",
+    "bench": "tsx scripts/bench-nesting.ts"
   },
   "dependencies": {
     "@fontsource/oswald": "^5.3.0",

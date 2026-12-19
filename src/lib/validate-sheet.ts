@@ -22,13 +22,6 @@ function inside(p: NestPoint, polygon: NestPoint[]): boolean {
   }
   return contained;
 }
-function insideHoleWithClearance(outer: NestPoint[], hole: NestPoint[], gap: number): boolean {
-  if(!outer.every(point=>inside(point,hole)))return false;
-  for(let i=0;i<outer.length;i++)for(let j=0;j<hole.length;j++){
-    if(segmentDistance(outer[i],outer[(i+1)%outer.length],hole[j],hole[(j+1)%hole.length])<Math.max(gap-EPS,EPS))return false;
-  }
-  return true;
-}
 function pointDistance(p: NestPoint,a: NestPoint,b: NestPoint) {
   const dx=b.x-a.x,dy=b.y-a.y,l=dx*dx+dy*dy;
   const t=l ? Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/l)) : 0;
@@ -59,22 +52,123 @@ export function validateOutline(loops: NestPoint[][]): string[] {
   }
   return errors;
 }
+/**
+ * One loop of an outline, in the outline's own coordinates, with its segments
+ * as (ax, ay, bx, by, minX, minY, maxX, maxY) rows sorted by minX. Placing a
+ * part only translates its outline, so this is worked out once per outline and
+ * shared by every placement and every candidate spot that uses it.
+ */
+type PreparedLoop = { points: NestPoint[]; minX: number; minY: number; maxX: number; maxY: number; segments: Float64Array };
+type PreparedOutline = { outer: PreparedLoop[]; holes: PreparedLoop[] };
+const preparedOutlines = new WeakMap<NestPoint[][], PreparedOutline>();
+
+function prepareLoop(points: NestPoint[]): PreparedLoop {
+  const rows: number[][] = [];
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i], b = points[(i + 1) % points.length];
+    rows.push([a.x, a.y, b.x, b.y, Math.min(a.x, b.x), Math.min(a.y, b.y), Math.max(a.x, b.x), Math.max(a.y, b.y)]);
+    minX = Math.min(minX, a.x); minY = Math.min(minY, a.y); maxX = Math.max(maxX, a.x); maxY = Math.max(maxY, a.y);
+  }
+  rows.sort((r, s) => r[4] - s[4]);
+  return { points, minX, minY, maxX, maxY, segments: Float64Array.from(rows.flat()) };
+}
+
+function prepared(outline: NestPoint[][]): PreparedOutline {
+  let entry = preparedOutlines.get(outline);
+  if (!entry) {
+    const flags = holeFlags(outline);
+    entry = {
+      outer: outline.filter((_, i) => !flags[i]).map(prepareLoop),
+      holes: outline.filter((_, i) => flags[i]).map(prepareLoop),
+    };
+    preparedOutlines.set(outline, entry);
+  }
+  return entry;
+}
+
+// Numeric twins of cross/onSegment/intersects/pointDistance above, on
+// coordinates already translated, so pruned pair tests allocate nothing.
+const crossN = (ax: number, ay: number, bx: number, by: number, cx: number, cy: number) => (bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
+function onSegmentN(px: number, py: number, ax: number, ay: number, bx: number, by: number) {
+  return Math.abs(crossN(ax,ay,bx,by,px,py)) < 1e-10 && px >= Math.min(ax,bx)-1e-10 && px <= Math.max(ax,bx)+1e-10 && py >= Math.min(ay,by)-1e-10 && py <= Math.max(ay,by)+1e-10;
+}
+function pointDistanceN(px: number, py: number, ax: number, ay: number, bx: number, by: number) {
+  const dx=bx-ax,dy=by-ay,l=dx*dx+dy*dy;
+  const t=l ? Math.max(0,Math.min(1,((px-ax)*dx+(py-ay)*dy)/l)) : 0;
+  return Math.hypot(px-ax-t*dx,py-ay-t*dy);
+}
+function segmentDistanceN(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number) {
+  const apart = Math.max(ax,bx) < Math.min(cx,dx)-1e-10 || Math.max(cx,dx) < Math.min(ax,bx)-1e-10 || Math.max(ay,by) < Math.min(cy,dy)-1e-10 || Math.max(cy,dy) < Math.min(ay,by)-1e-10;
+  if (!apart) {
+    const ca=crossN(ax,ay,bx,by,cx,cy), da=crossN(ax,ay,bx,by,dx,dy), ac=crossN(cx,cy,dx,dy,ax,ay), bc=crossN(cx,cy,dx,dy,bx,by);
+    if ((ca*da < 0 && ac*bc < 0) || onSegmentN(ax,ay,cx,cy,dx,dy) || onSegmentN(bx,by,cx,cy,dx,dy) || onSegmentN(cx,cy,ax,ay,bx,by) || onSegmentN(dx,dy,ax,ay,bx,by)) return 0;
+  }
+  return Math.min(pointDistanceN(ax,ay,cx,cy,dx,dy),pointDistanceN(bx,by,cx,cy,dx,dy),pointDistanceN(cx,cy,ax,ay,bx,by),pointDistanceN(dx,dy,ax,ay,bx,by));
+}
+function insideN(px: number, py: number, loop: PreparedLoop, ox: number, oy: number): boolean {
+  const polygon = loop.points;
+  let contained = false;
+  for (let i=0,j=polygon.length-1;i<polygon.length;j=i++) {
+    const ax=polygon[i].x+ox, ay=polygon[i].y+oy, bx=polygon[j].x+ox, by=polygon[j].y+oy;
+    if (onSegmentN(px,py,ax,ay,bx,by)) return true;
+    if ((ay>py)!==(by>py) && px < (bx-ax)*(py-ay)/(by-ay)+ax) contained=!contained;
+  }
+  return contained;
+}
+
+/**
+ * Whether any segment of `a` (shifted by oa) and any of `b` (shifted by ob)
+ * satisfy `tooClose`. Only pairs whose boxes come within `reach` of each other
+ * are measured: any pair further apart is at least that far apart, and
+ * `reach` is at least the largest distance `tooClose` can reject.
+ */
+function anyCloseSegments(a: PreparedLoop, oax: number, oay: number, b: PreparedLoop, obx: number, oby: number, reach: number, tooClose: (distance: number) => boolean) {
+  const A = a.segments, B = b.segments;
+  // B's box in A's frame, grown by reach, and A's in B's.
+  const bMinX = b.minX+obx-oax-reach, bMaxX = b.maxX+obx-oax+reach, bMinY = b.minY+oby-oay-reach, bMaxY = b.maxY+oby-oay+reach;
+  const aMinX = a.minX+oax-obx-reach, aMaxX = a.maxX+oax-obx+reach, aMinY = a.minY+oay-oby-reach, aMaxY = a.maxY+oay-oby+reach;
+  const near: number[] = [];
+  for (let j = 0; j < B.length; j += 8) {
+    if (B[j+4] > aMaxX) break;
+    if (B[j+6] < aMinX || B[j+5] > aMaxY || B[j+7] < aMinY) continue;
+    near.push(j);
+  }
+  if (!near.length) return false;
+  const dx = obx - oax, dy = oby - oay;
+  for (let i = 0; i < A.length; i += 8) {
+    if (A[i+4] > bMaxX) break;
+    if (A[i+6] < bMinX || A[i+5] > bMaxY || A[i+7] < bMinY) continue;
+    const loX = A[i+4]-reach, hiX = A[i+6]+reach, loY = A[i+5]-reach, hiY = A[i+7]+reach;
+    for (const j of near) {
+      if (B[j+4]+dx > hiX) break;
+      if (B[j+6]+dx < loX || B[j+5]+dy > hiY || B[j+7]+dy < loY) continue;
+      const distance = segmentDistanceN(A[i]+oax,A[i+1]+oay,A[i+2]+oax,A[i+3]+oay,B[j]+obx,B[j+1]+oby,B[j+2]+obx,B[j+3]+oby);
+      if (tooClose(distance)) return true;
+    }
+  }
+  return false;
+}
+
+/** insideHoleWithClearance, on prepared loops. */
+function insideHoleWithClearanceN(outer: PreparedLoop, ox: number, oy: number, hole: PreparedLoop, hx: number, hy: number, gap: number): boolean {
+  // A point beyond the hole's box by more than the on-edge tolerance is outside it.
+  if (outer.minX+ox < hole.minX+hx-1e-9 || outer.maxX+ox > hole.maxX+hx+1e-9 || outer.minY+oy < hole.minY+hy-1e-9 || outer.maxY+oy > hole.maxY+hy+1e-9) return false;
+  if (!outer.points.every(point => insideN(point.x+ox, point.y+oy, hole, hx, hy))) return false;
+  const limit = Math.max(gap-EPS, EPS);
+  return !anyCloseSegments(outer, ox, oy, hole, hx, hy, Math.max(limit, 1e-9), distance => distance < limit);
+}
+
 /** Exact pair check shared by nesting and the final DXF export gate. */
 export function placementsConflict(p: NestPlacement, other: NestPlacement, gap: number): boolean {
   if(p.x>other.x+other.width+gap || other.x>p.x+p.width+gap || p.y>other.y+other.height+gap || other.y>p.y+p.height+gap) return false;
-  const loops=(placement:NestPlacement, holes:boolean)=>{
-    const flags=holeFlags(placement.outline);
-    return placement.outline.filter((_,i)=>flags[i]===holes).map(loop=>loop.map(v=>({x:v.x+placement.x,y:v.y+placement.y})));
-  };
-  const outer=loops(p,false), otherOuter=loops(other,false);
-  const cutouts=loops(p,true), otherCutouts=loops(other,true);
-  if(outer.some(a=>otherCutouts.some(h=>insideHoleWithClearance(a,h,gap))) || otherOuter.some(a=>cutouts.some(h=>insideHoleWithClearance(a,h,gap)))) return false;
-  for(const a of outer) for(const b of otherOuter) {
-    if(inside(a[0],b)||inside(b[0],a)) return true;
-    for(let ai=0;ai<a.length;ai++) for(let bi=0;bi<b.length;bi++) {
-      const dist=segmentDistance(a[ai],a[(ai+1)%a.length],b[bi],b[(bi+1)%b.length]);
-      if(dist<=1e-10 || dist<gap-EPS) return true;
-    }
+  const mine = prepared(p.outline), theirs = prepared(other.outline);
+  if(mine.outer.some(a=>theirs.holes.some(h=>insideHoleWithClearanceN(a,p.x,p.y,h,other.x,other.y,gap))) || theirs.outer.some(a=>mine.holes.some(h=>insideHoleWithClearanceN(a,other.x,other.y,h,p.x,p.y,gap)))) return false;
+  const reach = Math.max(gap, 0) + 1e-9;
+  for(const a of mine.outer) for(const b of theirs.outer) {
+    const boxesMeet = !(a.minX+p.x > b.maxX+other.x+1e-9 || b.minX+other.x > a.maxX+p.x+1e-9 || a.minY+p.y > b.maxY+other.y+1e-9 || b.minY+other.y > a.maxY+p.y+1e-9);
+    if(boxesMeet && (insideN(a.points[0].x+p.x,a.points[0].y+p.y,b,other.x,other.y) || insideN(b.points[0].x+other.x,b.points[0].y+other.y,a,p.x,p.y))) return true;
+    if(anyCloseSegments(a,p.x,p.y,b,other.x,other.y,reach,distance=>distance<=1e-10 || distance<gap-EPS)) return true;
   }
   return false;
 }
