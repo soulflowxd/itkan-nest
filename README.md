@@ -192,6 +192,10 @@ bun scripts/verify-export.ts "C:\path\to\sheet.dxf"
 ```
 
 The Vercel config builds the Vite site and optional admin API routes.
+`nesting.vercel.app` is a manual alias, so Vercel does not move it by itself.
+The `alias-production` GitHub Action points it at each finished production
+deploy of `main`; it needs a Vercel access token in the repository secret
+`VERCEL_TOKEN`.
 `.env*` files are ignored by Git. Do not commit CAD jobs, credentials, or private
 team files to this public repository.
 

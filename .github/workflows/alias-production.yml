@@ -1,0 +1,88 @@
+name: Point nesting.vercel.app at production
+
+# nesting.vercel.app is a manual alias: another Vercel account owns that name as
+# a project domain, so Vercel will not move it to new production deploys on its
+# own. GitHub deployment events are off for this project, but the Vercel GitHub
+# app posts a "Vercel" commit status for every deploy. When a production deploy
+# of the current tip of main finishes, point the alias at it.
+
+on:
+  status:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alias-production
+  cancel-in-progress: false
+
+jobs:
+  alias:
+    if: github.event.state == 'success' && github.event.context == 'Vercel'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      TEAM_ID: team_JKvC6ExUKuECnAHx1n7RLFPL
+      PROJECT_ID: prj_n9rPloDZk84LBHyMRymKXfDVAtNM
+      ALIAS: nesting.vercel.app
+      TARGET_URL: ${{ github.event.target_url }}
+      SHA: ${{ github.event.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Point the alias at this deploy
+        run: |
+          set -euo pipefail
+
+          if [ -z "${VERCEL_TOKEN}" ]; then
+            echo "::warning::The VERCEL_TOKEN secret is not set, so ${ALIAS} was not updated."
+            exit 0
+          fi
+
+          # Only the newest commit on main: an older deploy finishing late must
+          # not move the alias backwards.
+          main_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)
+          if [ "${SHA}" != "${main_sha}" ]; then
+            echo "Commit ${SHA} is not the tip of main (${main_sha}); skipping."
+            exit 0
+          fi
+
+          # The status links to the deploy's dashboard page, which ends in its id.
+          id="${TARGET_URL##*/}"
+          id="${id#dpl_}"
+          if ! [[ "${id}" =~ ^[A-Za-z0-9]+$ ]]; then
+            echo "::error::Could not read a deployment id from ${TARGET_URL}"
+            exit 1
+          fi
+
+          api() {
+            curl --silent --show-error --fail-with-body \
+              -H "Authorization: Bearer ${VERCEL_TOKEN}" "$@"
+          }
+
+          code=$(curl --silent --show-error -o deployment.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${VERCEL_TOKEN}" \
+            "https://api.vercel.com/v13/deployments/dpl_${id}?teamId=${TEAM_ID}")
+          if [ "${code}" = "404" ]; then
+            echo "dpl_${id} is not a deployment this token can see; skipping."
+            exit 0
+          elif [ "${code}" != "200" ]; then
+            echo "::error::Vercel returned HTTP ${code} for dpl_${id}"
+            cat deployment.json
+            exit 1
+          fi
+          deployment=$(cat deployment.json)
+          project=$(jq -r '.projectId // ""' <<<"${deployment}")
+          target=$(jq -r '.target // ""' <<<"${deployment}")
+          state=$(jq -r '.readyState // ""' <<<"${deployment}")
+          url=$(jq -r '.url // ""' <<<"${deployment}")
+
+          if [ "${project}" != "${PROJECT_ID}" ] || [ "${target}" != "production" ] || [ "${state}" != "READY" ]; then
+            echo "dpl_${id} is not a ready production deploy of this project (${project} ${target} ${state}); skipping."
+            exit 0
+          fi
+
+          api -X POST -H "Content-Type: application/json" \
+            -d "{\"alias\":\"${ALIAS}\"}" \
+            "https://api.vercel.com/v2/deployments/dpl_${id}/aliases?teamId=${TEAM_ID}" > /dev/null
+          echo "${ALIAS} now points at ${url}"
